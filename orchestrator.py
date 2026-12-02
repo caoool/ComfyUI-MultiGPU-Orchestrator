@@ -16,7 +16,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
-from uuid import UUID
+from uuid import UUID, uuid4
+
+if __package__:
+    from .admission import AdmissionSettings, MARKER_HEADER
+else:
+    from admission import AdmissionSettings, MARKER_HEADER
 
 try:
     import aiohttp
@@ -149,6 +154,13 @@ class WorkerState:
     client_bridge_ready: dict[str, asyncio.Event] = field(default_factory=dict)
     respawning: bool = False
     respawn_blocked: bool = False
+    slot_index: int = 0
+    gpu_uuid: str | None = None
+    temp_directory: Path | None = None
+
+    @property
+    def worker_id(self) -> str:
+        return f"{self.gpu_index}-{self.slot_index}"
 
     @property
     def load(self) -> int:
@@ -161,6 +173,9 @@ class WorkerState:
     def public_dict(self) -> dict[str, Any]:
         return {
             "gpu_index": self.gpu_index,
+            "slot_index": self.slot_index,
+            "worker_id": self.worker_id,
+            "gpu_uuid": self.gpu_uuid,
             "port": self.port,
             "url": self.url,
             "status": self.status,
@@ -187,6 +202,46 @@ def parse_device_list(value: str | None) -> list[int] | None:
     return devices
 
 
+def qualify_temp_files(value: Any, directory: Path) -> None:
+    """Translate a worker's relative file descriptors into primary /view subfolders."""
+    if isinstance(value, list):
+        for item in value:
+            qualify_temp_files(item, directory)
+    elif isinstance(value, dict):
+        if value.get("type") == "temp" and isinstance(value.get("filename"), str):
+            subfolder = value.get("subfolder") or ""
+            if isinstance(subfolder, str):
+                value["subfolder"] = "/".join(filter(None, (directory.name, "temp", subfolder)))
+        else:
+            for item in value.values():
+                qualify_temp_files(item, directory)
+
+
+def qualify_job_files(job: Any, directory: Path) -> None:
+    if isinstance(job, dict):
+        for key in ("outputs", "preview_output"):
+            qualify_temp_files(job.get(key), directory)
+
+
+def configure_worker_temp_inputs() -> None:
+    primary_temp = os.environ.get("COMFYUI_MGPU_PRIMARY_TEMP_DIRECTORY")
+    if not primary_temp:
+        return
+    import folder_paths
+
+    annotated_filepath = folder_paths.annotated_filepath
+
+    def resolve_input(name: str):
+        filename, base = annotated_filepath(name)
+        if name.endswith("[temp]"):
+            return filename, primary_temp
+        return filename, base
+
+    # Uploads and qualified previews are submitted relative to the main server.
+    # Keep native temp output allocation and startup/shutdown cleanup slot-local.
+    folder_paths.annotated_filepath = resolve_input
+
+
 def find_free_port(host: str = "127.0.0.1") -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind((host, 0))
@@ -207,13 +262,17 @@ def worker_log_dir(comfy_root: Path) -> Path:
     return Path(configured) if configured else comfy_root / "logs" / "mgpu-workers"
 
 
-def worker_log_path(comfy_root: Path, gpu_index: int) -> Path:
-    return worker_log_dir(comfy_root) / f"gpu-{gpu_index}.log"
+def worker_log_path(comfy_root: Path, gpu_index: int, slot_index: int = 0) -> Path:
+    slot = f"-slot-{slot_index}" if slot_index else ""
+    return worker_log_dir(comfy_root) / f"gpu-{gpu_index}{slot}.log"
 
 
-def reset_worker_logs(comfy_root: Path, gpu_indices: list[int]) -> dict[int, Path]:
+def reset_worker_logs(comfy_root: Path, gpu_indices: list[int | tuple[int, int]]) -> dict[int | tuple[int, int], Path]:
     log_dir = worker_log_dir(comfy_root)
-    log_paths = {gpu_index: worker_log_path(comfy_root, gpu_index) for gpu_index in gpu_indices}
+    log_paths = {
+        device: worker_log_path(comfy_root, *device) if isinstance(device, tuple) else worker_log_path(comfy_root, device)
+        for device in gpu_indices
+    }
     try:
         log_dir.mkdir(parents=True, exist_ok=True)
         stale_paths = [path for path in log_dir.glob("*.log") if path.is_file()]
@@ -274,12 +333,13 @@ def _optional_path_flag(command: list[str], flag: str, value: Any) -> None:
 
 
 def build_worker_command(
-    gpu_index: int,
+    gpu_index: int | str,
     port: int,
     *,
     python_executable: str | None = None,
     comfy_root: Path | None = None,
     comfy_args: Any = None,
+    temp_directory: Path | None = None,
 ) -> list[str]:
     root = comfy_root or find_comfy_root()
     command = [
@@ -299,32 +359,79 @@ def build_worker_command(
         _optional_path_flag(command, "--base-directory", getattr(comfy_args, "base_directory", None))
         _optional_path_flag(command, "--output-directory", getattr(comfy_args, "output_directory", None))
         _optional_path_flag(command, "--input-directory", getattr(comfy_args, "input_directory", None))
-        _optional_path_flag(command, "--temp-directory", getattr(comfy_args, "temp_directory", None))
         _optional_path_flag(command, "--user-directory", getattr(comfy_args, "user_directory", None))
         for config_path in getattr(comfy_args, "extra_model_paths_config", []) or []:
             _optional_path_flag(command, "--extra-model-paths-config", config_path)
+
+    _optional_path_flag(command, "--temp-directory", temp_directory or getattr(comfy_args, "temp_directory", None))
 
     extra_flags = os.environ.get("COMFYUI_MGPU_WORKER_FLAGS", "").strip()
     if extra_flags:
         import shlex
 
-        command.extend(shlex.split(extra_flags))
+        if temp_directory is None:
+            command.extend(shlex.split(extra_flags))
+        else:
+            # ComfyUI's final CLI values must agree with the slot's device, port and paths.
+            command[2:2] = shlex.split(extra_flags)
 
     return command
 
 
 def discover_cuda_devices() -> list[int]:
     configured = parse_device_list(os.environ.get("COMFYUI_MGPU_DEVICES"))
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES")
     if configured is not None:
-        return configured
+        if any(gpu < 0 for gpu in configured):
+            raise ValueError("COMFYUI_MGPU_DEVICES requires nonnegative GPU indices")
+        configured = list(dict.fromkeys(configured))
+        if mask is None:
+            return configured
 
     try:
         import torch
 
-        return list(range(torch.cuda.device_count()))
+        count = torch.cuda.device_count()
     except Exception:
         logging.exception("%s Failed to query torch.cuda.device_count()", LOG_PREFIX)
-        return []
+        count = 0
+
+    available = list(range(count))
+    if mask is not None and count:
+        visible = [token.strip() for token in mask.split(",")][:count]
+        if all(token.isdecimal() for token in visible):
+            available = [int(token) for token in visible]
+        elif not all(token.startswith(("GPU-", "MIG-")) for token in visible):
+            raise ValueError("CUDA_VISIBLE_DEVICES must use numeric indices or GPU UUIDs consistently")
+        elif any(a.startswith(b) or b.startswith(a) for i, a in enumerate(visible) for b in visible[i + 1:]):
+            raise ValueError("CUDA_VISIBLE_DEVICES contains overlapping GPU UUID selectors")
+    if configured is not None:
+        unavailable = set(configured) - set(available)
+        if unavailable:
+            raise ValueError(f"COMFYUI_MGPU_DEVICES selects GPUs outside CUDA_VISIBLE_DEVICES: {sorted(unavailable)}")
+        return configured
+    return list(dict.fromkeys(available))
+
+
+def cuda_device_selector(gpu_index: int) -> str:
+    # Numeric selections use CUDA's physical ordinals. UUID masks use the visible ordinal.
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
+    if 0 <= gpu_index < len(visible) and visible[gpu_index].strip().startswith(("GPU-", "MIG-")):
+        return visible[gpu_index].strip()
+    return str(gpu_index)
+
+
+def cuda_device_uuid(gpu_index: int) -> str | None:
+    selector = cuda_device_selector(gpu_index)
+    try:
+        import torch
+
+        mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+        ordinal = [token.strip() for token in mask.split(",")].index(selector) if mask else gpu_index
+        uuid = getattr(torch.cuda.get_device_properties(ordinal), "uuid", None)
+        return str(uuid) if uuid else None
+    except Exception:
+        return None
 
 
 def parse_status_filter(value: str | None) -> list[str] | None:
@@ -704,6 +811,7 @@ class MultiGpuOrchestrator:
         self._started = False
         self._closing = False
         self._start_lock = asyncio.Lock()
+        self._dispatch_lock = asyncio.Lock()
         self._history_lock = asyncio.Lock()
         self._pending_history: dict[str, WorkerState] = {}
         self._history_sync_task: asyncio.Task | None = None
@@ -714,7 +822,12 @@ class MultiGpuOrchestrator:
         self.auto_start = bool(self.config.get("auto_start", True))
         self.auto_respawn = bool(self.config.get("auto_respawn", True))
         self.requeue_pending_on_respawn = bool(self.config.get("requeue_pending_on_respawn", True))
+        workers_per_gpu = parse_positive_int(os.environ.get("COMFYUI_MGPU_WORKERS_PER_GPU", "1"))
+        if workers_per_gpu is None:
+            raise ValueError("COMFYUI_MGPU_WORKERS_PER_GPU must be a positive integer")
+        self.workers_per_gpu = workers_per_gpu
         self.routing_policy = "least_busy"
+        self.admission = AdmissionSettings(self.workers_per_gpu)
         self.startup_timeout = float(
             os.environ.get("COMFYUI_MGPU_STARTUP_TIMEOUT", DEFAULT_STARTUP_TIMEOUT_SECONDS)
         )
@@ -741,23 +854,37 @@ class MultiGpuOrchestrator:
             await self._ensure_session()
 
             devices = discover_cuda_devices()
-            log_paths = reset_worker_logs(self.comfy_root, devices)
+            slots = [(gpu, slot) for slot in range(self.workers_per_gpu) for gpu in devices]
+            log_paths = reset_worker_logs(self.comfy_root, slots)
             if not devices:
                 logging.warning("%s No CUDA devices found; UI will fall back to native /prompt", LOG_PREFIX)
                 return
 
             self._comfy_args = self._load_comfy_args()
+            uuids = {gpu: cuda_device_uuid(gpu) for gpu in devices}
+            known_uuids = [uuid.lower() for uuid in uuids.values() if uuid is not None]
+            if len(known_uuids) != len(set(known_uuids)):
+                raise ValueError("Multiple GPU indices resolve to the same CUDA device UUID")
+            primary_temp = None
+            if self.workers_per_gpu > 1:
+                import folder_paths
 
-            for gpu_index in devices:
+                primary_temp = Path(folder_paths.get_temp_directory())
+
+            for gpu_index, slot_index in slots:
                 if self._closing:
                     break
-                port = find_free_port()
+                port = self._unused_worker_port()
                 worker = WorkerState(
                     gpu_index=gpu_index,
+                    slot_index=slot_index,
+                    gpu_uuid=uuids[gpu_index],
                     port=port,
                     url=f"http://127.0.0.1:{port}",
-                    log_path=str(log_paths[gpu_index]),
+                    log_path=str(log_paths[gpu_index, slot_index]),
                 )
+                if primary_temp is not None:
+                    worker.temp_directory = primary_temp / f"mgpu-{worker.worker_id}"
                 self.workers.append(worker)
                 self._spawn_worker(worker, self._comfy_args)
 
@@ -780,6 +907,7 @@ class MultiGpuOrchestrator:
             worker.pending = 0
         self.connected_client_ids.clear()
         await asyncio.gather(*(self._terminate_worker_process(worker) for worker in self.workers))
+        self.admission.close()
         if self._session:
             await self._session.close()
             self._session = None
@@ -795,15 +923,35 @@ class MultiGpuOrchestrator:
                     worker.process.terminate()
                 except Exception:
                     logging.debug(
-                        "%s Failed to terminate worker for GPU %s during shutdown",
+                        "%s Failed to terminate worker %s during shutdown",
                         LOG_PREFIX,
-                        worker.gpu_index,
+                        worker.worker_id,
                         exc_info=True,
                     )
+        if self.admission.enabled:
+            for worker in self.workers:
+                process = worker.process
+                if process is not None and process.poll() is None:
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+            self.admission.close()
 
-    def _worker_for_gpu(self, gpu_index: int) -> WorkerState | None:
+    def _unused_worker_port(self) -> int:
+        assigned = {worker.port for worker in self.workers}
+        port = find_free_port()
+        while port in assigned:
+            port = find_free_port()
+        return port
+
+    def _worker_for_id(self, worker_id: str | int) -> WorkerState | None:
+        worker_id = str(worker_id)
+        if worker_id.isdecimal():
+            worker_id = f"{int(worker_id)}-0"
         for worker in self.workers:
-            if worker.gpu_index == gpu_index:
+            if worker.worker_id == worker_id:
                 return worker
         return None
 
@@ -841,6 +989,8 @@ class MultiGpuOrchestrator:
                 await asyncio.sleep(0.1)
             if process.poll() is None:
                 process.kill()
+                if process.poll() is None:
+                    await asyncio.to_thread(process.wait)
         worker.process = None
 
     def _worker_log_tail(self, worker: WorkerState, max_bytes: int = 32768) -> str:
@@ -869,9 +1019,9 @@ class MultiGpuOrchestrator:
             worker.running = 0
             worker.pending = 0
             logging.warning(
-                "%s Worker for GPU %s exited with code %s%s",
+                "%s Worker %s exited with code %s%s",
                 LOG_PREFIX,
-                worker.gpu_index,
+                worker.worker_id,
                 process.returncode,
                 f"; see {worker.log_path}" if worker.log_path else "",
             )
@@ -884,8 +1034,8 @@ class MultiGpuOrchestrator:
             await self._respawn_worker(worker)
         return True
 
-    async def stop_worker(self, gpu_index: int) -> WorkerState | None:
-        worker = self._worker_for_gpu(gpu_index)
+    async def stop_worker(self, worker_id: str | int) -> WorkerState | None:
+        worker = self._worker_for_id(worker_id)
         if worker is None:
             return None
         self._forget_worker_runtime_state(worker)
@@ -898,8 +1048,8 @@ class MultiGpuOrchestrator:
         worker.respawn_blocked = False
         return worker
 
-    async def restart_worker(self, gpu_index: int) -> WorkerState | None:
-        worker = self._worker_for_gpu(gpu_index)
+    async def restart_worker(self, worker_id: str | int) -> WorkerState | None:
+        worker = self._worker_for_id(worker_id)
         if worker is None:
             return None
         await self._ensure_session()
@@ -918,9 +1068,9 @@ class MultiGpuOrchestrator:
         worker.respawning = True
         pending_count = len(worker.pending_prompt_payloads)
         logging.warning(
-            "%s Respawning worker for GPU %s with %s tracked pending job(s)%s",
+            "%s Respawning worker %s with %s tracked pending job(s)%s",
             LOG_PREFIX,
-            worker.gpu_index,
+            worker.worker_id,
             pending_count,
             "" if self.requeue_pending_on_respawn else "; pending-job requeue is disabled",
         )
@@ -945,7 +1095,7 @@ class MultiGpuOrchestrator:
 
     async def _start_worker_with_retry(self, worker: WorkerState, *, prefer_existing_port: bool) -> bool:
         ports = [worker.port] if prefer_existing_port else []
-        ports.append(find_free_port())
+        ports.append(self._unused_worker_port())
         seen_ports: set[int] = set()
         for port in ports:
             if port in seen_ports:
@@ -965,17 +1115,17 @@ class MultiGpuOrchestrator:
             tail = self._worker_log_tail(worker)
             if self._has_marker(tail, CUDA_ERROR_MARKERS):
                 logging.error(
-                    "%s Worker for GPU %s failed with a CUDA error during restart; not retrying",
+                    "%s Worker %s failed with a CUDA error during restart; not retrying",
                     LOG_PREFIX,
-                    worker.gpu_index,
+                    worker.worker_id,
                 )
                 return False
             if not self._has_marker(tail, ADDRESS_IN_USE_MARKERS):
                 return False
             logging.warning(
-                "%s Worker for GPU %s could not bind port %s; trying a different port",
+                "%s Worker %s could not bind port %s; trying a different port",
                 LOG_PREFIX,
-                worker.gpu_index,
+                worker.worker_id,
                 port,
             )
             await self._terminate_worker_process(worker)
@@ -997,14 +1147,21 @@ class MultiGpuOrchestrator:
 
     def _spawn_worker(self, worker: WorkerState, comfy_args: Any) -> None:
         command = build_worker_command(
-            worker.gpu_index,
+            cuda_device_selector(worker.gpu_index),
             worker.port,
             comfy_root=self.comfy_root,
             comfy_args=comfy_args,
+            temp_directory=worker.temp_directory,
         )
         env = os.environ.copy()
         env[WORKER_ENV_FLAG] = "1"
         env[PARENT_PID_ENV] = str(os.getpid())
+        env["COMFYUI_MGPU_GPU_INDEX"] = str(worker.gpu_index)
+        env["COMFYUI_MGPU_WORKER_ID"] = worker.worker_id
+        if worker.temp_directory:
+            env["COMFYUI_MGPU_PRIMARY_TEMP_DIRECTORY"] = str(worker.temp_directory.parent)
+        if self.admission.enabled:
+            env.update(self.admission.worker_env(worker.gpu_index, worker.slot_index))
         stdout_target: Any = subprocess.DEVNULL
         stderr_target: Any = subprocess.DEVNULL
         try:
@@ -1026,12 +1183,13 @@ class MultiGpuOrchestrator:
                     log_path = Path(worker.log_path) if worker.log_path else worker_log_path(
                         self.comfy_root,
                         worker.gpu_index,
+                        worker.slot_index,
                     )
                     log_path.parent.mkdir(parents=True, exist_ok=True)
                     log_path.touch(exist_ok=True)
                     worker.log_path = str(log_path)
                     header = (
-                        f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] Starting worker GPU {worker.gpu_index} "
+                        f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] Starting worker {worker.worker_id} "
                         f"(pid={worker.process.pid}): {' '.join(command)}\n"
                     )
                     threading.Thread(
@@ -1043,16 +1201,16 @@ class MultiGpuOrchestrator:
                     worker.log_path = None
                     threading.Thread(target=_drain_worker_output, args=(worker.process.stdout,), daemon=True).start()
                     logging.warning(
-                        "%s Unable to open worker log for GPU %s; worker output will be discarded",
+                        "%s Unable to open worker log for worker %s; worker output will be discarded",
                         LOG_PREFIX,
-                        worker.gpu_index,
+                        worker.worker_id,
                         exc_info=True,
                     )
             worker.status = "starting"
             logging.info(
-                "%s Started worker for GPU %s on %s (pid=%s, log=%s)",
+                "%s Started worker %s on %s (pid=%s, log=%s)",
                 LOG_PREFIX,
-                worker.gpu_index,
+                worker.worker_id,
                 worker.url,
                 worker.process.pid,
                 worker.log_path,
@@ -1060,7 +1218,7 @@ class MultiGpuOrchestrator:
         except Exception as exc:
             worker.status = "failed"
             worker.error = str(exc)
-            logging.exception("%s Failed to start worker for GPU %s", LOG_PREFIX, worker.gpu_index)
+            logging.exception("%s Failed to start worker %s", LOG_PREFIX, worker.worker_id)
 
     async def _wait_for_worker(self, worker: WorkerState) -> None:
         deadline = time.monotonic() + self.startup_timeout
@@ -1087,7 +1245,21 @@ class MultiGpuOrchestrator:
             raise RuntimeError("orchestrator session is not ready")
         async with self._session.get(worker.url + route) as response:
             response.raise_for_status()
-            return await response.json()
+            if self.admission.enabled and route in {"/queue", "/system_stats"}:
+                expected = self.admission.marker(worker.gpu_index, worker.slot_index)
+                if response.headers.get(MARKER_HEADER) != expected:
+                    raise RuntimeError("worker did not confirm its physical GPU admission gate")
+            data = await response.json()
+        if worker.temp_directory and isinstance(data, dict):
+            path = route.split("?", 1)[0]
+            if path == "/history" or path.startswith("/history/"):
+                for entry in data.values():
+                    if isinstance(entry, dict):
+                        qualify_temp_files(entry.get("outputs"), worker.temp_directory)
+            elif path == "/api/jobs":
+                for job in data.get("jobs", []):
+                    qualify_job_files(job, worker.temp_directory)
+        return data
 
     async def _fetch_worker_json_with_query(
         self,
@@ -1095,12 +1267,8 @@ class MultiGpuOrchestrator:
         route: str,
         query: dict[str, Any] | None = None,
     ) -> Any:
-        if self._session is None:
-            raise RuntimeError("orchestrator session is not ready")
         query_string = f"?{urlencode(query, doseq=True)}" if query else ""
-        async with self._session.get(worker.url + route + query_string) as response:
-            response.raise_for_status()
-            return await response.json()
+        return await self._fetch_worker_json(worker, route + query_string)
 
     async def refresh_worker_queue(self, worker: WorkerState) -> None:
         if worker.status == "stopped":
@@ -1129,6 +1297,12 @@ class MultiGpuOrchestrator:
         if not healthy:
             return None
 
+        if self.admission.enabled:
+            gpu_load = {}
+            for worker in healthy:
+                gpu_load[worker.gpu_index] = gpu_load.get(worker.gpu_index, 0) + worker.load
+            lowest = min(gpu_load.values())
+            healthy = [worker for worker in healthy if gpu_load[worker.gpu_index] == lowest]
         min_load = min(worker.load for worker in healthy)
         candidates = [worker for worker in healthy if worker.load == min_load]
         for _ in range(len(self.workers)):
@@ -1140,16 +1314,26 @@ class MultiGpuOrchestrator:
 
     async def proxy_prompt(self, request: Any, no_worker_fallback: Any = None) -> Any:
         await self.start()
-        await self.refresh_queues()
         json_data = await request.json()
-        attempted: set[int] = set()
+        if self.admission.enabled:
+            if isinstance(json_data, dict) and json_data.get("prompt_id") is None:
+                json_data = {**json_data, "prompt_id": str(uuid4())}
+            # Include the fresh queue read and worker acknowledgement, so
+            # simultaneous callers do not all observe the same idle GPU.
+            async with self._dispatch_lock:
+                return await self._dispatch_prompt(request, json_data, no_worker_fallback)
+        return await self._dispatch_prompt(request, json_data, no_worker_fallback)
+
+    async def _dispatch_prompt(self, request: Any, json_data: dict[str, Any], no_worker_fallback: Any) -> Any:
+        await self.refresh_queues()
+        attempted: set[str] = set()
         last_error: str | None = None
 
         while len(attempted) < len(self.workers):
             worker = self.select_worker()
-            if worker is None or worker.gpu_index in attempted:
+            if worker is None or worker.worker_id in attempted:
                 break
-            attempted.add(worker.gpu_index)
+            attempted.add(worker.worker_id)
             client_id = json_data.get("client_id")
             if client_id:
                 client_id = str(client_id)
@@ -1172,18 +1356,22 @@ class MultiGpuOrchestrator:
                 last_error = await response.text()
                 worker.status = "unhealthy"
                 worker.error = last_error
+                if self.admission.enabled:
+                    return self._uncertain_prompt_response(worker, json_data)
             except Exception as exc:
                 last_error = str(exc)
                 worker.status = "unhealthy"
                 worker.error = last_error
                 logging.warning(
-                    "%s Failed to forward prompt to GPU %s: %s",
+                    "%s Failed to forward prompt to worker %s: %s",
                     LOG_PREFIX,
-                    worker.gpu_index,
+                    worker.worker_id,
                     exc,
                 )
+                if self.admission.enabled and not isinstance(exc, aiohttp.ClientConnectorError):
+                    return self._uncertain_prompt_response(worker, json_data)
 
-        if no_worker_fallback is not None:
+        if no_worker_fallback is not None and not self.admission.enabled:
             logging.warning(
                 "%s No healthy workers are available; submitting prompt to the primary ComfyUI server",
                 LOG_PREFIX,
@@ -1201,6 +1389,18 @@ class MultiGpuOrchestrator:
             },
             status=424,
         )
+
+    @staticmethod
+    def _uncertain_prompt_response(worker: WorkerState, payload: dict[str, Any]) -> Any:
+        return web.json_response({
+            "error": {
+                "type": "mgpu_submission_unconfirmed",
+                "message": "The worker may have accepted this prompt. Check its queue or history before retrying.",
+            },
+            "node_errors": {},
+            "prompt_id": payload.get("prompt_id"),
+            "worker_id": worker.worker_id,
+        }, status=502)
 
     async def prompt_status_response(self) -> Any:
         if self._started:
@@ -1220,32 +1420,34 @@ class MultiGpuOrchestrator:
             *(self.ensure_bridge(worker, client_id) for worker in workers),
             return_exceptions=True,
         )
-        connected_workers = [
-            worker.gpu_index
+        connected_ids = {
+            worker.worker_id
             for worker, result in zip(workers, results)
             if result is True
-        ]
+        }
 
         await self.refresh_queues()
         retry_workers = [
             worker
             for worker in self.workers
-            if worker.healthy and worker.gpu_index not in connected_workers
+            if worker.healthy and worker.worker_id not in connected_ids
         ]
         retry_results = await asyncio.gather(
             *(self.ensure_bridge(worker, client_id) for worker in retry_workers),
             return_exceptions=True,
         )
-        connected_workers.extend(
-            worker.gpu_index
+        connected_ids.update(
+            worker.worker_id
             for worker, result in zip(retry_workers, retry_results)
             if result is True
         )
 
         await self._send_client_snapshot(client_id)
+        connected = [worker for worker in self.workers if worker.worker_id in connected_ids]
         return {
             "client_id": client_id,
-            "connected_workers": connected_workers,
+            "connected_workers": list(dict.fromkeys(worker.gpu_index for worker in connected)),
+            "connected_worker_ids": [worker.worker_id for worker in connected],
             "status": build_queue_info(self.workers),
         }
 
@@ -1335,10 +1537,10 @@ class MultiGpuOrchestrator:
             if self.prompt_to_worker.get(prompt_id) is worker:
                 self.prompt_to_worker.pop(prompt_id, None)
         logging.info(
-            "%s Discarded %s pending prompt(s) from GPU %s after respawn",
+            "%s Discarded %s pending prompt(s) from worker %s after respawn",
             LOG_PREFIX,
             len(discarded_prompt_ids),
-            worker.gpu_index,
+            worker.worker_id,
         )
 
     async def _requeue_worker_pending_prompts(self, worker: WorkerState) -> None:
@@ -1348,35 +1550,39 @@ class MultiGpuOrchestrator:
         worker.pending_prompt_payloads.clear()
         worker.accepted_prompt_ids.clear()
         for old_prompt_id, payload in pending_payloads:
+            if self.admission.enabled:
+                payload = {**payload, "prompt_id": old_prompt_id}
             try:
                 response = await self._post_worker(worker, "/prompt", payload)
                 body = await response.read()
                 if response.status == 200:
                     self._remember_prompt_worker(worker, body, payload)
                     logging.info(
-                        "%s Requeued pending prompt %s on GPU %s",
+                        "%s Requeued pending prompt %s on worker %s",
                         LOG_PREFIX,
                         old_prompt_id,
-                        worker.gpu_index,
+                        worker.worker_id,
                     )
                 else:
-                    worker.pending_prompt_payloads[old_prompt_id] = payload
-                    worker.accepted_prompt_ids.add(old_prompt_id)
+                    if not self.admission.enabled or response.status < 500:
+                        worker.pending_prompt_payloads[old_prompt_id] = payload
+                        worker.accepted_prompt_ids.add(old_prompt_id)
                     logging.warning(
-                        "%s Failed to requeue pending prompt %s on GPU %s: status %s",
+                        "%s Failed to requeue pending prompt %s on worker %s: status %s",
                         LOG_PREFIX,
                         old_prompt_id,
-                        worker.gpu_index,
+                        worker.worker_id,
                         response.status,
                     )
             except Exception as exc:
-                worker.pending_prompt_payloads[old_prompt_id] = payload
-                worker.accepted_prompt_ids.add(old_prompt_id)
+                if not self.admission.enabled or isinstance(exc, aiohttp.ClientConnectorError):
+                    worker.pending_prompt_payloads[old_prompt_id] = payload
+                    worker.accepted_prompt_ids.add(old_prompt_id)
                 logging.warning(
-                    "%s Failed to requeue pending prompt %s on GPU %s: %s",
+                    "%s Failed to requeue pending prompt %s on worker %s: %s",
                     LOG_PREFIX,
                     old_prompt_id,
-                    worker.gpu_index,
+                    worker.worker_id,
                     exc,
                 )
 
@@ -1418,9 +1624,9 @@ class MultiGpuOrchestrator:
                 return not task.done()
             except asyncio.TimeoutError:
                 logging.warning(
-                    "%s Timed out waiting for worker websocket bridge GPU %s client %s",
+                    "%s Timed out waiting for worker websocket bridge worker %s client %s",
                     LOG_PREFIX,
-                    worker.gpu_index,
+                    worker.worker_id,
                     client_id,
                 )
                 return False
@@ -1435,9 +1641,9 @@ class MultiGpuOrchestrator:
             return not task.done()
         except asyncio.TimeoutError:
             logging.warning(
-                "%s Timed out waiting for worker websocket bridge GPU %s client %s",
+                "%s Timed out waiting for worker websocket bridge worker %s client %s",
                 LOG_PREFIX,
-                worker.gpu_index,
+                worker.worker_id,
                 client_id,
             )
             return False
@@ -1482,9 +1688,9 @@ class MultiGpuOrchestrator:
         except Exception as exc:
             ready.set()
             logging.warning(
-                "%s Worker websocket bridge closed for GPU %s client %s: %s",
+                "%s Worker websocket bridge closed for worker %s client %s: %s",
                 LOG_PREFIX,
-                worker.gpu_index,
+                worker.worker_id,
                 client_id,
                 exc,
             )
@@ -1515,6 +1721,8 @@ class MultiGpuOrchestrator:
         if message_type not in FORWARDED_WS_TYPES:
             return
         data = message.get("data")
+        if message_type == "executed" and worker.temp_directory and isinstance(data, dict):
+            qualify_temp_files(data.get("output"), worker.temp_directory)
         if message_type == "progress_state":
             data = self._enrich_progress_state(worker, data)
         if message_type == "execution_start":
@@ -1689,7 +1897,7 @@ class MultiGpuOrchestrator:
                         worker.pending_prompt_payloads.pop(job_id, None)
                         worker.accepted_prompt_ids.discard(job_id)
             except Exception as exc:
-                errors.append({"gpu_index": worker.gpu_index, "error": str(exc)})
+                errors.append({"gpu_index": worker.gpu_index, "worker_id": worker.worker_id, "error": str(exc)})
 
         # Read snapshots directly: refresh_queues can respawn a failed worker.
         for worker in self.workers:
@@ -1844,6 +2052,10 @@ class MultiGpuOrchestrator:
                 response = await self._request_worker_response(worker, request.method, f"/api/jobs/{prompt_id}")
                 body = await response.read()
                 if response.status == 200:
+                    if worker.temp_directory:
+                        job = json.loads(body)
+                        qualify_job_files(job, worker.temp_directory)
+                        return web.json_response(job)
                     return web.Response(
                         body=body,
                         status=response.status,
@@ -2161,6 +2373,7 @@ class MultiGpuOrchestrator:
                 results.append(
                     {
                         "gpu_index": worker.gpu_index,
+                        "worker_id": worker.worker_id,
                         "status": response.status,
                         "ok": 200 <= response.status < 300,
                         "body": text,
@@ -2170,6 +2383,7 @@ class MultiGpuOrchestrator:
                 results.append(
                     {
                         "gpu_index": worker.gpu_index,
+                        "worker_id": worker.worker_id,
                         "status": 0,
                         "ok": False,
                         "body": str(exc),
@@ -2260,6 +2474,7 @@ class MultiGpuOrchestrator:
                 "requeue_pending_on_respawn": self.requeue_pending_on_respawn,
                 "started": self._started,
                 "worker_mode": os.environ.get(WORKER_ENV_FLAG) == "1",
+                "workers_per_gpu": self.workers_per_gpu,
                 "routing_policy": self.routing_policy,
                 "workers": [worker.public_dict() for worker in self.workers],
             }
@@ -2272,14 +2487,16 @@ class MultiGpuOrchestrator:
         payload = await _read_json_or_empty(request)
         return web.json_response(self.update_config(payload))
 
-    async def worker_log_response(self, gpu_index: int, cursor: int | None) -> Any:
-        worker = self._worker_for_gpu(gpu_index)
+    async def worker_log_response(self, worker_id: str | int, cursor: int | None) -> Any:
+        worker = self._worker_for_id(worker_id)
         if worker is None:
             return web.json_response({"error": "worker not found"}, status=404)
         if not worker.log_path:
             return web.json_response({"error": "worker log is unavailable"}, status=404)
         payload = read_log_chunk(Path(worker.log_path), cursor)
         payload["gpu_index"] = worker.gpu_index
+        if "-" in str(worker_id):
+            payload["worker_id"] = worker.worker_id
         payload["session_id"] = self.log_session_id
         return web.json_response(payload)
 
@@ -2351,7 +2568,8 @@ def register_routes() -> MultiGpuOrchestrator | None:
     orchestrator = MultiGpuOrchestrator(prompt_server)
     _ORCHESTRATOR = orchestrator
     routes = prompt_server.routes
-    install_direct_prompt_routing(prompt_server, orchestrator)
+    if not install_direct_prompt_routing(prompt_server, orchestrator) and orchestrator.admission.enabled:
+        raise SystemExit("Multi-GPU admission requires direct prompt routing on the primary")
 
     @routes.get("/mgpu/status")
     async def mgpu_status(_request):
@@ -2379,37 +2597,28 @@ def register_routes() -> MultiGpuOrchestrator | None:
 
     prompt_server.app.on_shutdown.append(close_workers_with_primary)
 
-    @routes.post("/mgpu/workers/{gpu_index}/stop")
+    @routes.post("/mgpu/workers/{worker_id}/stop")
     async def mgpu_worker_stop(request):
-        try:
-            gpu_index = int(request.match_info.get("gpu_index"))
-        except (TypeError, ValueError):
-            return web.json_response({"error": "invalid gpu index"}, status=400)
-        worker = await orchestrator.stop_worker(gpu_index)
+        worker = await orchestrator.stop_worker(request.match_info["worker_id"])
         if worker is None:
             return web.json_response({"error": "worker not found"}, status=404)
         return web.json_response({"worker": worker.public_dict()})
 
-    @routes.post("/mgpu/workers/{gpu_index}/restart")
+    @routes.post("/mgpu/workers/{worker_id}/restart")
     async def mgpu_worker_restart(request):
-        try:
-            gpu_index = int(request.match_info.get("gpu_index"))
-        except (TypeError, ValueError):
-            return web.json_response({"error": "invalid gpu index"}, status=400)
-        worker = await orchestrator.restart_worker(gpu_index)
+        worker = await orchestrator.restart_worker(request.match_info["worker_id"])
         if worker is None:
             return web.json_response({"error": "worker not found"}, status=404)
         return web.json_response({"worker": worker.public_dict()})
 
-    @routes.get("/mgpu/workers/{gpu_index}/logs")
+    @routes.get("/mgpu/workers/{worker_id}/logs")
     async def mgpu_worker_logs(request):
         try:
-            gpu_index = int(request.match_info.get("gpu_index"))
             cursor_value = request.rel_url.query.get("cursor")
             cursor = int(cursor_value) if cursor_value is not None else None
         except (TypeError, ValueError):
             return web.json_response({"error": "invalid worker log request"}, status=400)
-        return await orchestrator.worker_log_response(gpu_index, cursor)
+        return await orchestrator.worker_log_response(request.match_info["worker_id"], cursor)
 
     @routes.post("/mgpu/prompt")
     async def mgpu_prompt(request):

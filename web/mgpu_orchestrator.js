@@ -428,7 +428,15 @@ function trimWorkerLogText(value) {
   return firstNewline >= 0 ? trimmed.slice(firstNewline + 1) : trimmed;
 }
 
-function createWorkerLogPanel(gpuIndex) {
+function workerLabel(worker, workers) {
+  const gpuIndex = Number(worker.gpu_index);
+  if (workers.some((other) => other !== worker && Number(other.gpu_index) === gpuIndex)) {
+    return `GPU ${gpuIndex} · Worker ${Number(worker.slot_index)}`;
+  }
+  return `GPU ${gpuIndex}`;
+}
+
+function createWorkerLogPanel(workerId, label) {
   let output = null;
   let message = null;
   let cursor = null;
@@ -468,7 +476,7 @@ function createWorkerLogPanel(gpuIndex) {
       40;
     try {
       const suffix = cursor === null ? "" : `?cursor=${encodeURIComponent(cursor)}`;
-      const response = await api.fetchApi(`/mgpu/workers/${gpuIndex}/logs${suffix}`, {
+      const response = await api.fetchApi(`/mgpu/workers/${encodeURIComponent(workerId)}/logs${suffix}`, {
         signal: currentController.signal,
       });
       if (!response.ok) throw new Error(`status ${response.status}`);
@@ -501,7 +509,7 @@ function createWorkerLogPanel(gpuIndex) {
       }
     } catch (error) {
       if (currentController.signal.aborted || output !== currentOutput) return;
-      currentMessage.textContent = `Unable to load GPU ${gpuIndex} logs: ${error}`;
+      currentMessage.textContent = `Unable to load ${label} logs: ${error}`;
       currentMessage.hidden = false;
     } finally {
       if (controller === currentController) {
@@ -523,7 +531,7 @@ function createWorkerLogPanel(gpuIndex) {
     message.hidden = true;
     output = document.createElement("pre");
     output.className = "mgpu-log-output";
-    output.setAttribute("aria-label", `GPU ${gpuIndex} worker logs`);
+    output.setAttribute("aria-label", `${label} logs`);
     panel.append(message, output);
     container.replaceChildren(panel);
     refresh();
@@ -535,15 +543,17 @@ function createWorkerLogPanel(gpuIndex) {
 function registerWorkerLogTabs(workers) {
   for (const worker of workers || []) {
     const gpuIndex = Number(worker?.gpu_index);
-    if (!Number.isInteger(gpuIndex) || registeredWorkerLogTabs.has(gpuIndex)) continue;
-    const panel = createWorkerLogPanel(gpuIndex);
+    const workerId = String(worker?.worker_id ?? gpuIndex);
+    if (!Number.isInteger(gpuIndex) || registeredWorkerLogTabs.has(workerId)) continue;
+    const label = workerLabel(worker, workers);
+    const panel = createWorkerLogPanel(workerId, label);
     try {
       app.registerExtension({
-        name: `${EXTENSION_NAME}.logs.gpu-${gpuIndex}`,
+        name: `${EXTENSION_NAME}.logs.worker-${workerId}`,
         bottomPanelTabs: [
           {
-            id: `mgpu-worker-log-${gpuIndex}`,
-            title: `GPU ${gpuIndex}`,
+            id: `mgpu-worker-log-${workerId}`,
+            title: label,
             targetPanel: "terminal",
             type: "custom",
             render: panel.render,
@@ -551,9 +561,9 @@ function registerWorkerLogTabs(workers) {
           },
         ],
       });
-      registeredWorkerLogTabs.add(gpuIndex);
+      registeredWorkerLogTabs.add(workerId);
     } catch (error) {
-      console.warn(`[ComfyUI-MGPU] Unable to register GPU ${gpuIndex} log tab.`, error);
+      console.warn(`[ComfyUI-MGPU] Unable to register ${label} log tab.`, error);
     }
   }
 }
@@ -844,19 +854,19 @@ function installMultiGpuMenu(originalFetchApi) {
       body.innerHTML = workers
         .map((worker) => {
           const status = String(worker.status || "unknown");
-          const gpuIndex = Number(worker.gpu_index);
+          const workerId = String(worker.worker_id ?? Number(worker.gpu_index));
           const workerUrl = escapeHtml(worker.url || "");
           const isHealthy = status === "healthy";
           const action = isHealthy ? "stop" : "restart";
           const actionLabel = isHealthy ? "Stop" : "Restart";
-          const actionKey = `${action}:${gpuIndex}`;
+          const actionKey = `${action}:${workerId}`;
           const busy = state.actionKey === actionKey;
           const disabled = status === "starting" || busy;
           return `
             <div class="mgpu-worker-row">
               <div class="mgpu-worker-main">
                 <div class="mgpu-worker-name">
-                  <span>GPU ${gpuIndex}</span>
+                  <span>${escapeHtml(workerLabel(worker, workers))}</span>
                   <span class="mgpu-status" data-tone="${statusTone(status)}">${escapeHtml(status)}</span>
                 </div>
                 <div class="mgpu-worker-stats">
@@ -866,7 +876,7 @@ function installMultiGpuMenu(originalFetchApi) {
                 </div>
                 <div class="mgpu-worker-url" title="${workerUrl}">${workerUrl}</div>
               </div>
-              <button class="mgpu-worker-action" type="button" data-mgpu-action="${action}" data-gpu-index="${gpuIndex}" ${disabled ? "disabled" : ""}>
+              <button class="mgpu-worker-action" type="button" data-mgpu-action="${action}" data-worker-id="${escapeHtml(workerId)}" ${disabled ? "disabled" : ""}>
                 ${busy ? "..." : actionLabel}
               </button>
             </div>
@@ -880,7 +890,7 @@ function installMultiGpuMenu(originalFetchApi) {
     state.panel.querySelector("[data-mgpu-auto-respawn]")?.addEventListener("change", updateAutoRespawn);
     state.panel.querySelector("[data-mgpu-requeue-pending]")?.addEventListener("change", updateRequeuePending);
     state.panel.querySelectorAll("[data-mgpu-action]").forEach((button) => {
-      button.addEventListener("click", () => runWorkerAction(button.dataset.gpuIndex, button.dataset.mgpuAction));
+      button.addEventListener("click", () => runWorkerAction(button.dataset.workerId, button.dataset.mgpuAction));
     });
   }
 
@@ -905,13 +915,13 @@ function installMultiGpuMenu(originalFetchApi) {
     }
   }
 
-  async function runWorkerAction(gpuIndex, action) {
+  async function runWorkerAction(workerId, action) {
     const normalizedAction = action === "stop" ? "stop" : "restart";
-    state.actionKey = `${normalizedAction}:${gpuIndex}`;
+    state.actionKey = `${normalizedAction}:${workerId}`;
     state.error = "";
     renderPanel();
     try {
-      const response = await originalFetchApi(`/mgpu/workers/${gpuIndex}/${normalizedAction}`, {
+      const response = await originalFetchApi(`/mgpu/workers/${encodeURIComponent(workerId)}/${normalizedAction}`, {
         method: "POST",
       });
       if (!response.ok) throw new Error(`${normalizedAction} failed with status ${response.status}`);

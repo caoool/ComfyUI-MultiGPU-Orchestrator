@@ -79,3 +79,17 @@ test("job queries use the parent API without browser rewriting", () => {
     }
   }
 });
+
+test("each worker slot gets its own console tab across status refreshes", () => {
+  const routes = loadRoutes("http://localhost:8188");
+  const tabs = [];
+  routes.app.registerExtension = (extension) => tabs.push(...extension.bottomPanelTabs);
+  const workers = [
+    { gpu_index: 0, slot_index: 0, worker_id: "0-0" },
+    { gpu_index: 0, slot_index: 1, worker_id: "0-1" },
+  ];
+  routes.registerWorkerLogTabs(workers);
+  routes.registerWorkerLogTabs(workers);
+  assert.deepEqual(tabs.map((tab) => tab.id), ["mgpu-worker-log-0-0", "mgpu-worker-log-0-1"]);
+  assert.deepEqual(tabs.map((tab) => tab.title), ["GPU 0 · Worker 0", "GPU 0 · Worker 1"]);
+});
