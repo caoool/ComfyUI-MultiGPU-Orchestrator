@@ -60,19 +60,50 @@ The default is one worker per visible GPU. To start two on each selected GPU, se
 Clients continue to submit standard API prompts. Each slot has its own process, queue,
 log and model cache. The first slot on GPU 0 is `0-0`, the second is `0-1`.
 
-With multiple slots, jobs on the same GPU execute one at a time until an operator
-configures a measured peak for each graph allowed to overlap. Jobs on different
-GPUs can run independently. Waiting jobs remain in ComfyUI's native queues and
+With multiple slots, jobs on different GPUs can run independently. Set
+`COMFYUI_MGPU_PROFILE_DIR` on the primary to a shared, persistent **local filesystem**
+directory writable by its workers to enable automatic same-GPU admission.
+Waiting jobs remain in ComfyUI's native queues and
 can be canceled. Worker management uses the slot ID (for example,
 `/mgpu/workers/0-1/logs`). Native save nodes using ComfyUI's file allocator
 write to `output/mgpu/<worker-id>/`. All workers retain read access to the
 shared output root. Custom nodes that write their own filenames must use unique
 paths when run concurrently.
 
-Measure two representative requests completed serially and concurrently on the
-same card before enabling overlap for a production graph. Record wall time to
-both successful outputs and the worst-case memory requirement of one request,
-including model loading and decoding. To identify a graph exported in API format:
+### Automatic peak measurement
+
+The first eligible request on each physical GPU runs alone. The worker clears
+its native node execution cache for that calibration, samples total device VRAM
+every 50 ms and at the execution boundaries, and incorporates available PyTorch
+allocator peak counters. A successful isolated execution with an empty initial
+node cache records a measurement. Overlapping, interrupted or cached executions
+cannot lower the estimate. Each budget includes 25% above the measured peak,
+rounded up, plus 512 MiB. A new sibling may start when live free memory covers
+its budget, every running job's full budget, and the card reserve (2048 MiB by
+default). A CUDA OOM invalidates the profile. When it happens during overlap,
+the next calibration also retains a higher minimum budget.
+
+The scheduler identifies supported stock nodes, their parameters, output targets,
+local model files and inputs. Fixed-shape graphs such as the stock single-image
+Hunyuan3D workflow can reuse a measurement across same-shape still images and
+standard sampler seeds. Sparse or content-dependent supported graphs use
+the exact image bytes and seeds. Unsupported custom nodes, opaque files and
+external inference services stay exclusive. This admission policy applies to
+each submitted prompt, including both web and API submissions. Its scope is one
+Orchestrator instance. External GPU allocations and sub-sampling-interval
+spikes can exceed the observed budget. Throughput depends on the workload.
+
+The SQLite store holds fingerprints and measurements across restarts. The
+device, Comfy core, CUDA/torch environment and execution options partition the
+measurements. Change `COMFYUI_MGPU_PROFILE_REVISION` and restart when changing
+external dependencies or hooks that alter memory use outside these checks.
+`GET /mgpu/status` includes `auto_profiling` with aggregate counts across all
+stored devices and runtimes. Unset the directory and restart to disable learning.
+
+### Manual profiles
+
+An optional server-owned profile takes precedence over automatic measurements.
+To identify a graph exported in API format, run
 
 ```sh
 python admission.py fingerprint workflow-api.json
@@ -91,8 +122,9 @@ printed SHA-256 and replace the example peak with your measured upper bound in M
 }
 ```
 
-Restart the primary after changing this file. Use an empty `profiles` object to
-keep exclusive execution. The fingerprint covers node types and inputs; node
+Restart the primary after changing this file. Empty `profiles` leaves automatic
+learning in control when enabled. Without either source, each GPU executes one
+request at a time. The manual fingerprint covers node types and inputs. Node
 display metadata and integer seed changes on the standard KSampler and
 KSamplerAdvanced do not affect it. A file at the same input path can change
 size or content without changing the graph. Only approve graphs with bounded

@@ -2464,8 +2464,14 @@ class MultiGpuOrchestrator:
             logging.debug("%s Primary asset seed trigger skipped", LOG_PREFIX, exc_info=True)
 
     async def status_response(self) -> Any:
+        if __package__:
+            from .profile_report import profile_summary
+        else:
+            from profile_report import profile_summary
+
         if self._started:
             await self.refresh_queues()
+        profile_directory = os.environ.get("COMFYUI_MGPU_PROFILE_DIR") if self.workers_per_gpu > 1 else None
         return web.json_response(
             {
                 "enabled": True,
@@ -2475,6 +2481,7 @@ class MultiGpuOrchestrator:
                 "started": self._started,
                 "worker_mode": os.environ.get(WORKER_ENV_FLAG) == "1",
                 "workers_per_gpu": self.workers_per_gpu,
+                "auto_profiling": await profile_summary(profile_directory),
                 "routing_policy": self.routing_policy,
                 "workers": [worker.public_dict() for worker in self.workers],
             }
