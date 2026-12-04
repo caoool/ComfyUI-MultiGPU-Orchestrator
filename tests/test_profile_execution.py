@@ -123,6 +123,19 @@ class ProfileExecutionTests(unittest.TestCase):
         self.finish(1, status())
         self.assertIsNotNone(self.queues[2].get(timeout=0))
 
+    def test_client_supplied_cache_fingerprints_do_not_train_or_use_profiles(self):
+        self.store.record(self.key, 0, 400)
+        self.start(0, "running")
+        request = item("injected")
+        request[2]["1"]["is_changed"] = ["preseeded"]
+        self.queues[1].queue.append(request)
+        self.assertIsNone(self.queues[1].get(timeout=0))
+        self.finish(0, status(["1"]))
+        self.assertIsNotNone(self.queues[1].get(timeout=0))
+        self.assertIsNone(self.gates[1].profile_state)
+        self.finish(1, status())
+        self.assertEqual(self.store.lookup(self.key).samples, 1)
+
     def test_native_cache_reset_only_for_calibration(self):
         class Executor:
             reset = Mock()

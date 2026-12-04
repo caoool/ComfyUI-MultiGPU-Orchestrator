@@ -189,10 +189,14 @@ class GpuAdmission:
                 pass
         return None
 
-    def key_for(self, item):
+    def key_for(self, item, *, initial=False):
         if self.store is None:
             return None
         try:
+            # The native executor fills this field after admission. An API
+            # client that pre-seeds its cache fingerprints must stay exclusive.
+            if initial and any("is_changed" in node for node in item[2].values()):
+                return None
             return learning.item_key(item)
         except Exception:
             logging.debug("[ComfyUI-MGPU] Could not identify workload for profiling", exc_info=True)
@@ -310,7 +314,7 @@ def gate_prompt_queue(queue, gate: GpuAdmission) -> None:
                 if ticket_item is not None:
                     gate.release()
                 peak = gate.peak_for(candidate[2])
-                key = gate.key_for(candidate) if peak is None else None
+                key = gate.key_for(candidate, initial=True) if peak is None else None
                 ticket_item = candidate
             if gate.acquire(str(candidate[1]), peak, key):
                 # An input image or model may have changed while this job was queued.

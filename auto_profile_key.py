@@ -200,7 +200,10 @@ def auto_profile_key(graph: dict) -> str | None:
             seed = _SEEDS.get(kind)
             if not exact and seed and type(inputs.get(seed)) is int:
                 inputs[seed] = 0
-            normalized[node_id] = {key: val for key, val in node.items() if key != "_meta"}
+            # Native IsChangedCache adds is_changed to the original queue item
+            # during execution. Revalidate against the worker's files at both
+            # ends of the measurement, independent of this derived cache field.
+            normalized[node_id] = {key: val for key, val in node.items() if key not in ("_meta", "is_changed")}
             normalized[node_id]["inputs"] = inputs
         encoded = json.dumps(normalized, sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
         return hashlib.sha256(encoded.encode("ascii")).hexdigest()

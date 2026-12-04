@@ -114,6 +114,17 @@ class ProfileKeys(ProfileFixture):
 
 @unittest.skipUnless(Image, "image profile tests require ComfyUI's Pillow dependency")
 class ImageProfileKeys(ProfileFixture):
+    def test_executor_cache_field_does_not_change_a_verified_upload_key(self):
+        path = self.input / "upload.png"
+        Image.new("RGB", (8, 8)).save(path)
+        graph = {"1": node("LoadImage", image=path.name)}
+        before = auto_profile_key(graph)
+        self.assertIsNotNone(before)
+        graph["1"]["is_changed"] = ["executor-generated-file-hash"]
+        self.assertEqual(before, auto_profile_key(graph))
+        Image.new("RGB", (12, 8)).save(path)
+        self.assertNotEqual(before, auto_profile_key(graph))
+
     def test_hunyuan_equal_shape_and_distinct_header_or_voxel_settings(self):
         path = self.input / "one.png"
         Image.new("RGB", (8, 12), "white").save(path)
